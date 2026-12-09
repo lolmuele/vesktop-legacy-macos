@@ -22,3 +22,11 @@
  * import "core-js/actual/...";
  */
 import "core-js/es";
+
+// Web APIs (not ECMAScript, so not in core-js/es):
+// URL.canParse: Node 18.17 / Chrome 120. Electron 26 has Node 18.16.1, and
+// Vesktop's permission-check handler calls it on every permission check.
+// Throwing there froze the whole app as soon as Discord's code started.
+import "core-js/actual/url/can-parse";
+// URL.parse: Node 22.1 / Chrome 126.
+import "core-js/actual/url/parse";

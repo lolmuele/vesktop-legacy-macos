@@ -28,12 +28,19 @@ if (!appPath || !outDir) {
 }
 const WATCH_SECONDS = Number(secondsArg || 30);
 const PORT = 9222;
-const exeName = spawnSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleExecutable", path.join(appPath, "Contents", "Info.plist")], { encoding: "utf8" }).stdout.trim();
-if (!exeName) {
-  console.error(`Can't read CFBundleExecutable from ${appPath}`);
-  process.exit(1);
+// A macOS .app, or (for testing elsewhere) any executable; SMOKE_EXTRA_ARGS
+// adds arguments, e.g. "/path/to/electron" with SMOKE_EXTRA_ARGS="vesktop-dir".
+let exe = appPath;
+if (appPath.endsWith(".app")) {
+  const plist = path.join(appPath, "Contents", "Info.plist");
+  const exeName = spawnSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleExecutable", plist], { encoding: "utf8" }).stdout?.trim();
+  if (!exeName) {
+    console.error(`Can't read CFBundleExecutable from ${plist}`);
+    process.exit(1);
+  }
+  exe = path.join(appPath, "Contents", "MacOS", exeName);
 }
-const exe = path.join(appPath, "Contents", "MacOS", exeName);
+const extraArgs = (process.env.SMOKE_EXTRA_ARGS || "").split(" ").filter(Boolean);
 fs.mkdirSync(outDir, { recursive: true });
 
 // A fresh profile, as on first install, so Vesktop downloads today's Vencord.
@@ -60,7 +67,7 @@ const log = (...a) => console.error(`[smoke ${((Date.now() - t0) / 1000).toFixed
 
 // --- launch -----------------------------------------------------------------
 log("launching", exe);
-const child = spawn(exe, [`--remote-debugging-port=${PORT}`], {
+const child = spawn(exe, [...extraArgs, `--remote-debugging-port=${PORT}`], {
   stdio: ["ignore", "pipe", "pipe"],
   env: { ...process.env, VENCORD_USER_DATA_DIR: dataDir },
 });
@@ -159,6 +166,7 @@ const PROBE = `(() => {
       "Set.prototype.union": typeof Set.prototype.union === "function",
       "Promise.try": typeof Promise.try === "function",
       "Iterator.prototype.map": typeof globalThis.Iterator?.prototype?.map === "function",
+      "URL.canParse": typeof URL.canParse === "function",
     },
     loginForm: !!document.querySelector('input[name="email"], input[type="password"]') || /qr code|log in with qr/i.test(text),
     unsupported: /browser (is )?not supported|unsupported browser|update your browser|upgrade your browser/i.test(text),
@@ -168,6 +176,11 @@ const PROBE = `(() => {
 
 let screenshotOk = false;
 let probe = null;
+let rendererHung = false;
+let activeClient = null;
+let activeFrames = () => null;
+let activeScripts = () => new Map();
+const hangInfo = [];
 
 async function run() {
   const page = await findDiscordPage();
@@ -182,6 +195,7 @@ async function run() {
   log("found", page.url);
   const client = cdp(page.webSocketDebuggerUrl);
   await client.ready;
+  activeClient = client;
   client.on(({ method, params }) => {
     if (method === "Runtime.exceptionThrown") {
       const d = params.exceptionDetails;
@@ -201,27 +215,60 @@ async function run() {
   await client.send("Runtime.enable");
   await client.send("Log.enable");
   await client.send("Page.enable");
+  // Enabled now, while the page still answers, so a stuck page can be paused
+  // later to see where it's stuck.
+  await client.send("Debugger.enable").catch((e) => warnings.push(`Debugger.enable: ${e.message}`));
+  const scripts = new Map();
+  let pausedFrames = null;
+  client.on(({ method, params }) => {
+    if (method === "Debugger.scriptParsed") scripts.set(params.scriptId, params.url || "(no url)");
+    if (method === "Debugger.paused") pausedFrames = params.callFrames;
+  });
+  activeFrames = () => pausedFrames;
+  activeScripts = () => scripts;
+
+  const evaluate = async (expression = PROBE) => {
+    const r = await client.send("Runtime.evaluate", { expression, returnByValue: true }, 10_000).catch((e) => {
+      log("evaluate failed:", e.message);
+      return null;
+    });
+    return r?.result?.value;
+  };
+  log("before reload:", JSON.stringify(await evaluate()));
+
   // Reload so errors thrown during startup (before we attached) are seen too.
   // The preload runs again, so Vencord and the polyfills load again.
-  log("reloading the page");
-  await client.send("Page.reload", { ignoreCache: true }).catch((e) => warnings.push(`Reload: ${e.message}`));
-
-  const evaluate = async () => {
-    const r = await client.send("Runtime.evaluate", { expression: PROBE, returnByValue: true }, 10_000).catch(() => null);
-    probe = r?.result?.value ?? probe;
-  };
+  if (process.env.SMOKE_NO_RELOAD) {
+    log("not reloading (SMOKE_NO_RELOAD)");
+  } else {
+    log("reloading the page");
+    await client.send("Page.reload", { ignoreCache: true }).catch((e) => warnings.push(`Reload: ${e.message}`));
+  }
 
   // Wait for the login page, then keep watching for errors.
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
     await sleep(3000);
-    await evaluate();
+    probe = (await evaluate()) ?? probe;
     if (probe?.loginForm && probe?.vencord) break;
+    // Discord asks "Discord App Detected: open in your app?" when a Discord
+    // client runs on the same machine; continue to the login page.
+    const clicked = await evaluate(
+      `(() => { const b = [...document.querySelectorAll("button, a")].find(e => /continue in browser/i.test(e.textContent)); b?.click(); return !!b; })()`
+    );
+    if (clicked) log('clicked "Continue in Browser"');
   }
   log("page state:", JSON.stringify(probe));
+  if (!probe) {
+    rendererHung = (await evaluate("1 + 1")) !== 2;
+    if (rendererHung) {
+      failures.push("The page stopped responding (even `1 + 1` gets no answer): its main thread is stuck");
+      await diagnoseHang();
+    }
+  }
   log(`watching for ${WATCH_SECONDS}s`);
   await sleep(WATCH_SECONDS * 1000);
-  await evaluate();
+  probe = (await evaluate()) ?? probe;
 
   // Vesktop keeps its window hidden until Discord has loaded, and a hidden
   // window never paints, so the screenshot may time out. That's not fatal.
@@ -233,6 +280,34 @@ async function run() {
     warnings.push(`Screenshot: ${e.message}`);
   }
   client.close();
+}
+
+// Pause the stuck page and record where it is: the stack, and the source
+// around the top frames. Usually points straight at the loop.
+async function diagnoseHang() {
+  if (!activeClient) return;
+  const c = activeClient;
+  try {
+    await c.send("Debugger.pause", {}, 10_000);
+    for (let i = 0; i < 20 && !activeFrames(); i++) await sleep(500);
+    const frames = activeFrames();
+    if (!frames) {
+      hangInfo.push("Debugger.pause: no paused event");
+      return;
+    }
+    for (const [i, f] of frames.slice(0, 12).entries()) {
+      const { scriptId, lineNumber, columnNumber } = f.location;
+      const where = `${f.functionName || "(anonymous)"} @ ${activeScripts().get(scriptId) || f.url || scriptId}:${lineNumber + 1}:${columnNumber + 1}`;
+      hangInfo.push(where);
+      if (i < 4) {
+        const src = await c.send("Debugger.getScriptSource", { scriptId }, 10_000).catch(() => null);
+        const line = src?.scriptSource?.split("\n")[lineNumber] ?? "";
+        hangInfo.push(`    …${line.slice(Math.max(0, columnNumber - 250), columnNumber + 250)}…`);
+      }
+    }
+  } catch (e) {
+    hangInfo.push(`Couldn't pause the page: ${e.message}`);
+  }
 }
 
 let timedOut = false;
@@ -249,6 +324,12 @@ try {
   log(err.stack || err);
 }
 log(timedOut ? "timed out" : "done; writing the report");
+
+// A picture of the whole screen shows dialogs the page screenshot can't.
+if (process.platform === "darwin") {
+  const r = spawnSync("screencapture", ["-x", path.join(outDir, "desktop.png")], { timeout: 20_000 });
+  if (r.status !== 0) warnings.push("Desktop screenshot failed");
+}
 
 if (probe) {
   if (!probe.vencord) failures.push("window.Vencord is missing: Vencord didn't load");
@@ -276,7 +357,11 @@ fs.writeFileSync(path.join(outDir, "console.txt"), consoleLines.join("\n") + "\n
 for (const line of stdoutText.split("\n")) {
   if (OLD_ENGINE.test(line)) failures.push(`main process: ${firstLine(line.trim())}`);
 }
-fs.rmSync(dataDir, { recursive: true, force: true });
+try {
+  fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+} catch (e) {
+  log("couldn't remove the test profile:", e.message);
+}
 
 // --- report -----------------------------------------------------------------
 const uniq = (xs) => [...new Set(xs)];
@@ -299,6 +384,7 @@ const report = [
   `* Screenshot: ${screenshotOk ? "yes" : "no"}`,
   "",
   ...(failures.length ? ["### Failures", "", ...uniq(failures).map((f) => `* ${f}`), ""] : []),
+  ...(hangInfo.length ? ["### Where the page is stuck", "", "```", ...hangInfo, "```", ""] : []),
   ...(warnings.length ? ["### Warnings (not fatal)", "", ...uniq(warnings).slice(0, 40).map((w) => `* ${w}`), ""] : []),
 ].join("\n");
 fs.writeFileSync(path.join(outDir, "report.md"), report);

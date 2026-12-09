@@ -24,7 +24,7 @@ updated, exactly like upstream.
 |---|---|---|---|
 | 1 | `package.json` | `electron` pinned to the exact 26.x; `@types/node` → `^18.19.0`; add `core-js` | Electron 45 needs a newer macOS; Node 18 types make `tsc` catch Node APIs newer than Electron 26's Node |
 | 2 | `scripts/build/build.mts` | esbuild `target` `esnext` → `node18, chrome116` (main, preloads, keybind helper), `chrome116` (Vesktop's renderer) | esbuild then rewrites syntax that Chromium 116 / Node 18 can't parse |
-| 3 | new `src/legacy/polyfills.ts` (`import "core-js/es"`, from `scripts/polyfills.ts`), imported first in `src/main/index.ts`, `src/main/keybinds/hookProcess.ts`, `src/preload/index.ts`; also bundled alone to `dist/js/polyfills.js` | adds built-ins Chromium 116 / Node 18 lack (`Object.groupBy`, `Promise.withResolvers`, `Set` methods, iterator helpers, `Promise.try`, `RegExp.escape`, `Array.fromAsync`, ...). core-js only fills what's missing. Vencord is built with `target: esnext` and its main and preload code run in Vesktop's main process and preload, so those get the polyfills too. |
+| 3 | new `src/legacy/polyfills.ts` (`core-js/es` plus `URL.canParse` / `URL.parse`, from `scripts/polyfills.ts`), imported first in `src/main/index.ts`, `src/main/keybinds/hookProcess.ts`, `src/preload/index.ts`; also bundled alone to `dist/js/polyfills.js` | adds built-ins Chromium 116 / Node 18 lack (`Object.groupBy`, `Promise.withResolvers`, `Set` methods, iterator helpers, `Promise.try`, `RegExp.escape`, `Array.fromAsync`, ...) and `URL.canParse` / `URL.parse` (see below). core-js only fills what's missing. Vencord is built with `target: esnext` and its main and preload code run in Vesktop's main process and preload, so those get the polyfills too. |
 | 3b | `src/preload/index.ts`, `src/main/ipc.ts`, `src/shared/IpcEvents.ts` | the preload asks main for `polyfills.js` (new IPC `VCD_LEGACY_GET_POLYFILLS`) and runs it in the page in the same script as Vencord's renderer code, just before it, wrapped in a function | Vencord's renderer runs in the page's own JavaScript world, not the preload's. Without this, e.g. Vencord's `vcNarrator` settings crash on `Object.groupBy`. The function keeps the bundle's `"use strict"` from applying to Vencord. |
 | 4 | `package.json` → `build.electronFuses` | delete `grantFileProtocolExtraPrivileges` | that fuse was added in Electron 29 |
 | 5 | `package.json` → `build.mac`, `build.dmg` | targets DMG + zip, **x64 only**; `minimumSystemVersion: 10.13`; `identity: null`, `hardenedRuntime: false`, `notarize: false`; no `requirements` (Vencord's own certificate); no `CFBundleIconName`; DMG `UDZO` on **HFS+** | every 10.13 Mac is Intel; honest minimum version; no Apple Developer certificate; 10.13 can't open APFS DMGs |
@@ -36,6 +36,20 @@ updated, exactly like upstream.
 | 9 | `src/main/ipc.ts` | "copy image": `clipboard.write([new ClipboardItem(...)])` → `clipboard.write({ html, image: nativeImage.createFromBuffer(...) })` | Electron's `ClipboardItem` is newer than 26; same HTML + PNG on the clipboard |
 | 10 | `src/main/screenShare.ts` | cast the display-media `callback` to accept `null` | type-only: Electron 26 denies the share when given `null` (`CAPTURE_FAILURE`, checked in its `electron_browser_context.cc`), its `.d.ts` just doesn't say so |
 | 11 | `pnpm-workspace.yaml` | `allowBuilds: core-js: false` | pnpm refuses unapproved install scripts; core-js's only prints an ad |
+
+### `URL.canParse` froze the whole app
+
+Electron 26 ships **Node 18.16.1**, and `URL.canParse` arrived in Node 18.17
+(Chrome 120). Vesktop's `isDiscordUrl()` calls it, and that runs inside the
+**synchronous** permission-check handler (`setPermissionCheckHandler`).
+Discord's page checks permissions as soon as its code starts, the handler
+threw, and the main process and the page both locked up for good: no error
+message, no response even to the debugger. `tsc` didn't catch it because
+`URL`'s type comes from the DOM library, which has `canParse`. A sweep of
+Vesktop's main, preload and shared code found no other web API newer than
+Node 18.16. The smoke test now checks `URL.canParse` in the page, and when a
+page stops responding it says so (and tries to pause it to show where it's
+stuck) instead of hanging.
 
 The patch script is idempotent and every edit fails loudly if upstream
 changed the text it edits.
