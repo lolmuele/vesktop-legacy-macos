@@ -110,4 +110,13 @@ which case it only warns.
 
 ## Results log
 
-* (first build pending)
+* **v1.7.2-legacy.1** (2026-12-09): Vesktop v1.7.2, Electron 26.6.10.
+  All 16 Mach-O files minos ≤ 10.13 (highest 10.13), `LSMinimumSystemVersion`
+  10.13, DMG UDZO on HFS+. `uiohook-napi`'s macOS prebuild needed a newer
+  macOS, so it was rebuilt from source for 10.13 (global keybinds included).
+  Game detection: no macOS build upstream. Smoke test on macOS 15 Intel:
+  Discord's login page (form + QR code), no unsupported-browser notice, Vencord
+  loaded (183 plugins; the 2 that start before login started), all polyfills
+  present, Chrome 116 user agent. Not testable in CI: logging in, plugins that
+  start after login (Vencord starts most on `CONNECTION_OPEN`), voice,
+  push-to-talk, screen share.
