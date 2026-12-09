@@ -188,7 +188,17 @@ jobs:
 
       - name: Typecheck (Electron 26 and Node 18 types)
         working-directory: vesktop
-        run: pnpm testTypes
+        run: |
+          set -euo pipefail
+          # @vencord/venmic (Linux screen-share audio) is an optional dependency
+          # pnpm skips on macOS, so its types are missing; stub them for tsc.
+          stub=src/legacy/venmic-typecheck-stub.d.ts
+          if [[ ! -d node_modules/@vencord/venmic ]]; then
+            echo 'declare module "@vencord/venmic";' > "$stub"
+          fi
+          rc=0; pnpm testTypes || rc=$?
+          rm -f "$stub"
+          exit $rc
 
       - name: Build
         working-directory: vesktop
