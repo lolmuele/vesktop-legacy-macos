@@ -167,6 +167,7 @@ const PROBE = `(() => {
       "Promise.try": typeof Promise.try === "function",
       "Iterator.prototype.map": typeof globalThis.Iterator?.prototype?.map === "function",
       "URL.canParse": typeof URL.canParse === "function",
+      "PublicKeyCredential.parseRequestOptionsFromJSON": typeof PublicKeyCredential?.parseRequestOptionsFromJSON === "function",
     },
     loginForm: !!document.querySelector('input[name="email"], input[type="password"]') || /qr code|log in with qr/i.test(text),
     unsupported: /browser (is )?not supported|unsupported browser|update your browser|upgrade your browser/i.test(text),

@@ -157,6 +157,7 @@ replace scripts/build/build.mts '    createContext({
 echo "==> polyfills"
 mkdir -p src/legacy
 cp "$HERE/polyfills.ts" src/legacy/polyfills.ts
+cp "$HERE/polyfills-webauthn.ts" src/legacy/polyfills-webauthn.ts
 prepend_import src/main/index.ts 'import "../legacy/polyfills"; // vesktop-legacy-macos'
 prepend_import src/main/keybinds/hookProcess.ts 'import "../../legacy/polyfills"; // vesktop-legacy-macos'
 prepend_import src/preload/index.ts 'import "../legacy/polyfills"; // vesktop-legacy-macos'

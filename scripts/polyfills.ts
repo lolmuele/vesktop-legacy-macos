@@ -30,3 +30,7 @@ import "core-js/es";
 import "core-js/actual/url/can-parse";
 // URL.parse: Node 22.1 / Chrome 126.
 import "core-js/actual/url/parse";
+
+// PublicKeyCredential.parse*OptionsFromJSON (Chrome 129), for Discord's
+// passkey sign-in. Not in core-js; see polyfills-webauthn.ts.
+import "./polyfills-webauthn";

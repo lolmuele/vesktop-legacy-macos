@@ -337,6 +337,9 @@ jobs:
           repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           upstream="https://github.com/Vencord/Vesktop/releases/tag/$TAG"
           polyfills=$(sed -n 's/^import "\(core-js\/[^"]*\)";.*/`\1`/p' scripts/polyfills.ts | paste -sd, - | sed 's/,/, /g')
+          if grep -q '^import "./polyfills-webauthn"' scripts/polyfills.ts; then
+            polyfills="$polyfills, \`PublicKeyCredential.parse*OptionsFromJSON\` (passkey sign-in, scripts/polyfills-webauthn.ts)"
+          fi
           cat > notes.md <<EOF
           Unofficial build of [Vesktop $TAG]($upstream) (Discord with Vencord) for Intel Macs on **macOS $MACOS_MIN High Sierra and later**. On macOS 13 or newer, use the official Vesktop from [vesktop.dev](https://vesktop.dev) instead.
 
