@@ -1,0 +1,243 @@
+#!/usr/bin/env node
+// Launch the built Vesktop with an empty profile, let it download today's
+// Vencord and open Discord's login page, and check that it all works.
+// Never logs in: no Discord account or token is used.
+//
+// Usage: node scripts/smoke-test.mjs Vesktop.app OUT_DIR [SECONDS]
+//
+// Needs Node 22+ (global fetch and WebSocket). Talks to the page over the
+// Chrome DevTools protocol directly, because Electron 26 ships Chromium 116,
+// which is older than current Playwright supports.
+//
+// Env: GITHUB_TOKEN (optional) is passed to the app, which uses it for the
+// GitHub API call that finds Vencord's download (avoids rate limits on CI).
+//
+// Writes OUT_DIR/screenshot.png, console.txt, stdout.txt and report.md.
+// Exits 1 if the app dies, Discord or Vencord doesn't load, the polyfills are
+// missing, Discord says the browser is unsupported, or a script fails in a way
+// that points at the old engine (a missing function, a syntax error, ...).
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const [appPath, outDir, secondsArg] = process.argv.slice(2);
+if (!appPath || !outDir) {
+  console.error("usage: smoke-test.mjs Vesktop.app OUT_DIR [SECONDS]");
+  process.exit(2);
+}
+const WATCH_SECONDS = Number(secondsArg || 30);
+const PORT = 9222;
+const exe = path.join(appPath, "Contents", "MacOS", "Vesktop");
+fs.mkdirSync(outDir, { recursive: true });
+
+// A fresh profile, as on first install, so Vesktop downloads today's Vencord.
+// state.json skips the first-launch questions window.
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "vesktop-smoke-"));
+fs.writeFileSync(path.join(dataDir, "state.json"), JSON.stringify({ firstLaunch: false }));
+
+// What an engine that's too old looks like. Other errors (network, Discord's
+// own noise, a Vencord plugin broken by a Discord change) are only warnings.
+const OLD_ENGINE =
+  /is not a function|is not a constructor|is not defined|is not iterable|SyntaxError|Unexpected token|Invalid regular expression|Invalid flags|ERR_DLOPEN_FAILED|Symbol not found|image not found|NODE_MODULE_VERSION|Cannot find module/;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const failures = [];
+const warnings = [];
+const consoleLines = [];
+const exceptions = [];
+
+// --- launch -----------------------------------------------------------------
+const child = spawn(exe, [`--remote-debugging-port=${PORT}`], {
+  stdio: ["ignore", "pipe", "pipe"],
+  env: { ...process.env, VENCORD_USER_DATA_DIR: dataDir },
+});
+let exited = null;
+child.on("exit", (code, signal) => (exited = { code, signal }));
+const stdout = [];
+child.stdout.on("data", (d) => stdout.push(d));
+child.stderr.on("data", (d) => stdout.push(d));
+
+async function findDiscordPage() {
+  for (let i = 0; i < 120; i++) {
+    if (exited) return null;
+    try {
+      const targets = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
+      const page = targets.find((t) => t.type === "page" && /^https:\/\/(\w+\.)?discord\.com\//.test(t.url));
+      if (page) return page;
+    } catch {
+      // not up yet
+    }
+    await sleep(1000);
+  }
+  return null;
+}
+
+function cdp(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  let id = 0;
+  const pending = new Map();
+  const listeners = [];
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+    } else if (msg.method) {
+      listeners.forEach((fn) => fn(msg));
+    }
+  });
+  const ready = new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve);
+    ws.addEventListener("error", reject);
+  });
+  return {
+    ready,
+    send: (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const msgId = ++id;
+        pending.set(msgId, { resolve, reject });
+        ws.send(JSON.stringify({ id: msgId, method, params }));
+      }),
+    on: (fn) => listeners.push(fn),
+    close: () => ws.close(),
+  };
+}
+
+const describeArg = (a) => (a.value !== undefined ? String(a.value) : a.description || a.type);
+const firstLine = (s) => String(s).split("\n")[0].slice(0, 300);
+
+// Runs in the page.
+const PROBE = `(() => {
+  const V = window.Vencord;
+  const plugins = V?.Plugins?.plugins ? Object.values(V.Plugins.plugins) : [];
+  const text = document.body ? document.body.innerText : "";
+  return {
+    url: location.href,
+    userAgent: navigator.userAgent,
+    chrome: navigator.userAgent.match(/Chrome\\/([\\d.]+)/)?.[1] ?? null,
+    vencord: V != null,
+    vesktop: typeof VesktopNative !== "undefined",
+    plugins: plugins.length,
+    pluginsStarted: plugins.filter(p => p.started).length,
+    polyfills: {
+      "Object.groupBy": typeof Object.groupBy === "function",
+      "Promise.withResolvers": typeof Promise.withResolvers === "function",
+      "Set.prototype.union": typeof Set.prototype.union === "function",
+      "Promise.try": typeof Promise.try === "function",
+      "Iterator.prototype.map": typeof globalThis.Iterator?.prototype?.map === "function",
+    },
+    loginForm: !!document.querySelector('input[name="email"], input[type="password"]') || /qr code|log in with qr/i.test(text),
+    unsupported: /browser (is )?not supported|unsupported browser|update your browser|upgrade your browser/i.test(text),
+    textLength: text.length,
+  };
+})()`;
+
+let screenshotOk = false;
+let probe = null;
+try {
+  const page = await findDiscordPage();
+  if (!page) {
+    failures.push(exited ? `Vesktop exited before Discord loaded (${JSON.stringify(exited)})` : "Discord's page never opened");
+  } else {
+    const client = cdp(page.webSocketDebuggerUrl);
+    await client.ready;
+    client.on(({ method, params }) => {
+      if (method === "Runtime.exceptionThrown") {
+        const d = params.exceptionDetails;
+        const text = `${d.exception?.description || d.text} (${d.url || d.scriptId || "?"}:${d.lineNumber})`;
+        consoleLines.push(`[exception] ${text}`);
+        exceptions.push(text);
+      } else if (method === "Runtime.consoleAPICalled") {
+        const text = params.args.map(describeArg).join(" ");
+        consoleLines.push(`[${params.type}] ${text}`);
+        if (params.type === "error" && OLD_ENGINE.test(text)) failures.push(`console.error: ${firstLine(text)}`);
+      } else if (method === "Log.entryAdded") {
+        const e = params.entry;
+        consoleLines.push(`[log:${e.level}] ${e.text} ${e.url || ""}`);
+        if (e.level === "error" && OLD_ENGINE.test(e.text)) failures.push(`log: ${firstLine(e.text)}`);
+      }
+    });
+    await client.send("Runtime.enable");
+    await client.send("Log.enable");
+    await client.send("Page.enable");
+    // Reload so errors thrown during startup (before we attached) are seen too.
+    // The preload runs again, so Vencord and the polyfills load again.
+    await client.send("Page.reload", { ignoreCache: true });
+
+    // Wait for the login page, then keep watching for errors.
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      await sleep(2000);
+      const r = await client.send("Runtime.evaluate", { expression: PROBE, returnByValue: true }).catch(() => null);
+      probe = r?.result?.value ?? probe;
+      if (probe?.loginForm && probe?.vencord) break;
+    }
+    await sleep(WATCH_SECONDS * 1000);
+    const r = await client.send("Runtime.evaluate", { expression: PROBE, returnByValue: true }).catch(() => null);
+    probe = r?.result?.value ?? probe;
+
+    const shot = await client.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(outDir, "screenshot.png"), Buffer.from(shot.data, "base64"));
+    screenshotOk = true;
+    client.close();
+  }
+} catch (err) {
+  failures.push(`Smoke test error: ${err.stack || err}`);
+}
+
+if (probe) {
+  if (!probe.vencord) failures.push("window.Vencord is missing: Vencord didn't load");
+  else if (probe.plugins === 0) failures.push("Vencord loaded no plugins");
+  if (!probe.vesktop) failures.push("VesktopNative is missing: the preload didn't run");
+  for (const [name, ok] of Object.entries(probe.polyfills)) if (!ok) failures.push(`${name} is missing: polyfills didn't load in the page`);
+  if (!/^116\./.test(probe.chrome ?? "")) failures.push(`User agent isn't Chrome 116: ${probe.userAgent}`);
+  if (probe.unsupported) failures.push("Discord says this browser is unsupported or too old");
+  if (!probe.loginForm) failures.push(`Discord's login form didn't appear (at ${probe.url}, ${probe.textLength} chars of text)`);
+} else if (!failures.length) {
+  failures.push("Couldn't read the page");
+}
+
+for (const e of exceptions) (OLD_ENGINE.test(e) ? failures : warnings).push(`Uncaught: ${firstLine(e)}`);
+if (exited) failures.push(`Vesktop exited during the test (${JSON.stringify(exited)})`);
+
+// --- main-process output ----------------------------------------------------
+child.kill("SIGTERM");
+await sleep(3000);
+if (!exited) child.kill("SIGKILL");
+
+const stdoutText = Buffer.concat(stdout).toString("utf8");
+fs.writeFileSync(path.join(outDir, "stdout.txt"), stdoutText);
+fs.writeFileSync(path.join(outDir, "console.txt"), consoleLines.join("\n") + "\n");
+for (const line of stdoutText.split("\n")) {
+  if (OLD_ENGINE.test(line)) failures.push(`main process: ${firstLine(line.trim())}`);
+}
+fs.rmSync(dataDir, { recursive: true, force: true });
+
+// --- report -----------------------------------------------------------------
+const uniq = (xs) => [...new Set(xs)];
+const yes = (b) => (b ? "yes" : "**no**");
+const report = [
+  `## Smoke test: ${failures.length ? "FAILED" : "passed"}`,
+  "",
+  "Fresh profile, today's Vencord and discord.com, no login.",
+  "",
+  ...(probe
+    ? [
+        `* Page: ${probe.url}`,
+        `* Engine: Chrome ${probe.chrome}`,
+        `* Discord login form shown: ${yes(probe.loginForm)}; "unsupported browser" text: ${probe.unsupported ? "**yes**" : "no"}`,
+        `* Vencord loaded: ${yes(probe.vencord)}, ${probe.pluginsStarted} of ${probe.plugins} plugins started (Vencord's defaults)`,
+        `* Polyfills in the page: ${Object.entries(probe.polyfills).map(([k, v]) => `${k} ${v ? "✓" : "✗"}`).join(", ")}`,
+      ]
+    : ["* Page: not reached"]),
+  `* Watched for ${WATCH_SECONDS}s after the login page; uncaught page errors: ${exceptions.length}`,
+  `* Screenshot: ${screenshotOk ? "yes" : "no"}`,
+  "",
+  ...(failures.length ? ["### Failures", "", ...uniq(failures).map((f) => `* ${f}`), ""] : []),
+  ...(warnings.length ? ["### Warnings (not fatal)", "", ...uniq(warnings).slice(0, 40).map((w) => `* ${w}`), ""] : []),
+].join("\n");
+fs.writeFileSync(path.join(outDir, "report.md"), report);
+console.log(report);
+process.exit(failures.length ? 1 : 0);

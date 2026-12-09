@@ -1,0 +1,403 @@
+name: Build
+
+# Builds upstream Vesktop with Electron 26 so it runs on macOS 10.13 High
+# Sierra, checks it, and publishes it as a release of this repo.
+#
+# * Daily: builds Vesktop's latest release if this repo has no build of it yet.
+# * Push to main (patches, UPSTREAM or this file changed): rebuilds the tag in
+#   UPSTREAM as the next vX.Y.Z-legacy.N.
+# * By hand: any upstream tag, optionally without publishing.
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  push:
+    branches: [main]
+    paths:
+      - UPSTREAM
+      - scripts/**
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Vesktop tag to build, e.g. v1.7.2 (empty = the tag in UPSTREAM, "latest" = Vesktop''s latest release)'
+        required: false
+        default: ""
+      electron_version:
+        description: Electron version (empty = latest 26.x)
+        required: false
+        default: ""
+      macos_min:
+        description: Minimum macOS version
+        required: false
+        default: "10.13"
+      release:
+        description: Publish a release (off = build and test only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  MACOS_MIN: ${{ inputs.macos_min || '10.13' }}
+
+jobs:
+  resolve:
+    name: Pick the version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.r.outputs.tag }}
+      version: ${{ steps.r.outputs.version }}
+      release: ${{ steps.r.outputs.release }}
+      electron: ${{ steps.r.outputs.electron }}
+      skip: ${{ steps.r.outputs.skip }}
+      publish: ${{ steps.r.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: UPSTREAM
+          sparse-checkout-cone-mode: false
+
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          INPUT_ELECTRON: ${{ inputs.electron_version }}
+          INPUT_RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          latest() { gh api repos/Vencord/Vesktop/releases/latest --jq .tag_name; }
+          pinned=$(tr -d '[:space:]' < UPSTREAM)
+          case "$EVENT" in
+            schedule) tag=$(latest) ;;
+            workflow_dispatch)
+              case "$INPUT_REF" in
+                "") tag=$pinned ;;
+                latest) tag=$(latest) ;;
+                *) tag=$INPUT_REF ;;
+              esac ;;
+            *) tag=$pinned ;;
+          esac
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected Vesktop tag '$tag'"; exit 1; }
+
+          electron="${INPUT_ELECTRON:-$(npm view 'electron@^26' version --json | jq -r '[.] | flatten | sort_by(split(".") | map(tonumber)) | last')}"
+          [[ "$electron" =~ ^26\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected an Electron 26.x version, got '$electron'"; exit 1; }
+
+          # Builds of the same upstream tag are numbered: v1.7.2-legacy.1, .2, ...
+          last=$(gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
+            | sed -n "s/^${tag//./\\.}-legacy\.\([0-9][0-9]*\)$/\1/p" | sort -n | tail -1)
+          release="${tag}-legacy.$(( ${last:-0} + 1 ))"
+
+          skip=false
+          if [[ "$EVENT" == schedule && -n "$last" ]]; then skip=true; fi
+          publish=true
+          if [[ "$EVENT" == workflow_dispatch && "$INPUT_RELEASE" == false ]]; then publish=false; fi
+
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "release=$release"
+            echo "electron=$electron"
+            echo "skip=$skip"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          if [[ $skip == true ]]; then
+            echo "Vesktop $tag is already built (${tag}-legacy.$last); nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Building **$release** from Vesktop $tag with Electron $electron for macOS $MACOS_MIN (publish: $publish)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build:
+    name: Build and test
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    outputs:
+      minos: ${{ steps.verify.outputs.minos }}
+      smoke: ${{ steps.smoke.outputs.result }}
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE: ${{ needs.resolve.outputs.release }}
+      ELECTRON_VERSION: ${{ needs.resolve.outputs.electron }}
+      # Native add-ons rebuilt here must load on the old macOS.
+      MACOSX_DEPLOYMENT_TARGET: ${{ inputs.macos_min || '10.13' }}
+      CFLAGS: -mmacosx-version-min=${{ inputs.macos_min || '10.13' }}
+      CXXFLAGS: -mmacosx-version-min=${{ inputs.macos_min || '10.13' }}
+      LDFLAGS: -mmacosx-version-min=${{ inputs.macos_min || '10.13' }}
+      # No Apple Developer certificate: build unsigned.
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: legacy
+
+      - uses: actions/checkout@v7
+        with:
+          repository: Vencord/Vesktop
+          ref: ${{ needs.resolve.outputs.tag }}
+          path: vesktop
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+
+      - name: Install pnpm (the version Vesktop asks for)
+        run: |
+          set -euo pipefail
+          pm=$(jq -r .packageManager vesktop/package.json)
+          [[ "$pm" =~ ^pnpm@[0-9.]+ ]] || { echo "::error::Unexpected packageManager '$pm'"; exit 1; }
+          npm install -g "pnpm@$(sed 's/^pnpm@//; s/+.*//' <<<"$pm")"
+          pnpm --version
+
+      - name: Patch for Electron 26 and macOS ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+        run: bash legacy/scripts/patch-vesktop.sh vesktop "$ELECTRON_VERSION" "$RELEASE" "$MACOSX_DEPLOYMENT_TARGET"
+
+      - name: Archive the source (GPL-3.0)
+        run: |
+          set -euo pipefail
+          name="vesktop-$VERSION-legacy-source"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage/vesktop-legacy-macos"
+          (cd vesktop && git add -A && git diff --cached --stat && git archive "$(git write-tree)" | tar -x -C "$stage" && git reset -q)
+          git -C legacy archive HEAD | tar -x -C "$stage/vesktop-legacy-macos"
+          cat > "$stage/SOURCE.md" <<EOF
+          Source of $RELEASE: Vesktop $TAG (https://github.com/Vencord/Vesktop/tree/$TAG)
+          after scripts/patch-vesktop.sh, plus this repo's scripts in vesktop-legacy-macos/.
+          Build: pnpm install, then vesktop-legacy-macos/scripts/native-modules.sh, pnpm build,
+          pnpm exec electron-builder --mac --x64 (see .github/workflows/build.yml).
+          EOF
+          tar -czf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP" "$name"
+
+      - name: Install dependencies
+        working-directory: vesktop
+        # The lockfile is upstream's; the patch changed Electron, @types/node and core-js.
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Native add-ons for macOS ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+        run: bash legacy/scripts/native-modules.sh vesktop "$ELECTRON_VERSION" "$MACOSX_DEPLOYMENT_TARGET" "$RUNNER_TEMP/features.md"
+
+      - name: Typecheck (Electron 26 and Node 18 types)
+        working-directory: vesktop
+        run: pnpm testTypes
+
+      - name: Build
+        working-directory: vesktop
+        run: pnpm build
+
+      - name: Package
+        working-directory: vesktop
+        run: pnpm exec electron-builder --mac --x64 --publish never
+
+      - name: Verify the app
+        id: verify
+        run: |
+          set -euo pipefail
+          app=$(find vesktop/dist -maxdepth 2 -name 'Vesktop.app' -type d | head -1)
+          [[ -n "$app" ]] || { echo "::error::No Vesktop.app in vesktop/dist"; exit 1; }
+          echo "APP=$PWD/$app" >> "$GITHUB_ENV"
+          plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1"; }
+
+          ev=$(plist "$app/Contents/Frameworks/Electron Framework.framework/Resources/Info.plist" CFBundleVersion)
+          echo "Electron framework: $ev"
+          [[ "$ev" == "$ELECTRON_VERSION" ]] || { echo "::error::Bundled Electron is $ev, expected $ELECTRON_VERSION"; exit 1; }
+
+          lsmin=$(plist "$app/Contents/Info.plist" LSMinimumSystemVersion)
+          echo "LSMinimumSystemVersion: $lsmin"
+          [[ "$lsmin" == "$MACOSX_DEPLOYMENT_TARGET" ]] || { echo "::error::LSMinimumSystemVersion is $lsmin"; exit 1; }
+
+          [[ -f "$app/Contents/Resources/app.asar" ]] || { echo "::error::app.asar missing"; exit 1; }
+          echo "Native add-ons:"; find "$app" -name '*.node' -print
+
+          bash legacy/scripts/check-minos.sh "$MACOSX_DEPLOYMENT_TARGET" "$app" | tee "$RUNNER_TEMP/minos.txt"
+          echo "minos=$(sed -n 's/^SUMMARY: //p' "$RUNNER_TEMP/minos.txt")" >> "$GITHUB_OUTPUT"
+
+          # The DMG must open on 10.13: compressed (UDZO) with an HFS+ volume.
+          dmg=$(ls vesktop/dist/*.dmg)
+          hdiutil imageinfo "$dmg" | grep -q '^Format: UDZO' || { echo "::error::DMG isn't UDZO"; hdiutil imageinfo "$dmg" | head -20; exit 1; }
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
+          fs=$(diskutil info "$mnt" | sed -n 's/^ *File System Personality: *//p')
+          hdiutil detach "$mnt" >/dev/null
+          echo "DMG filesystem: $fs"
+          [[ "$fs" == *HFS* ]] || { echo "::error::DMG filesystem is '$fs', expected HFS+"; exit 1; }
+
+          {
+            echo "### App"
+            echo "Electron $ev, LSMinimumSystemVersion $lsmin, DMG UDZO / $fs"
+            echo '```'; cat "$RUNNER_TEMP/minos.txt"; echo '```'
+            echo "### Native features"; cat "$RUNNER_TEMP/features.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test (launch, Vencord, Discord login page)
+        id: smoke
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          rc=0
+          node legacy/scripts/smoke-test.mjs "$APP" "$RUNNER_TEMP/smoke" 30 || rc=$?
+          cat "$RUNNER_TEMP/smoke/report.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "result=$([[ $rc -eq 0 ]] && echo passed || echo failed)" >> "$GITHUB_OUTPUT"
+          pkill -f 'Vesktop.app' || true
+          exit $rc
+
+      - name: Upload smoke-test screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-test
+          path: ${{ runner.temp }}/smoke
+          if-no-files-found: ignore
+
+      - name: Prepare release files
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(vesktop/dist/*.dmg); zips=(vesktop/dist/*.zip)
+          [[ ${#dmgs[@]} -eq 1 && ${#zips[@]} -eq 1 ]] || { echo "::error::Expected one DMG and one zip: ${dmgs[*]} ${zips[*]}"; exit 1; }
+          mkdir -p out
+          base="Vesktop-${RELEASE#v}-x64"
+          cp "${dmgs[0]}" "out/$base.dmg"
+          cp "${dmgs[0]}" "out/Vesktop-Legacy-macOS.dmg"
+          cp "${zips[0]}" "out/$base.zip"
+          mv "$RUNNER_TEMP/vesktop-$VERSION-legacy-source.tar.gz" "out/vesktop-${RELEASE#v}-source.tar.gz"
+          (cd out && shasum -a 256 * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          cp "$RUNNER_TEMP/features.md" features.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: |
+            out
+            features.md
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE: ${{ needs.resolve.outputs.release }}
+      ELECTRON: ${{ needs.resolve.outputs.electron }}
+      MINOS: ${{ needs.build.outputs.minos }}
+      SMOKE: ${{ needs.build.outputs.smoke }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: files
+
+      - name: Write release notes
+        run: |
+          set -euo pipefail
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          upstream="https://github.com/Vencord/Vesktop/releases/tag/$TAG"
+          polyfills=$(sed -n 's/^import "\(core-js\/[^"]*\)";.*/`\1`/p' scripts/polyfills.ts | paste -sd, - | sed 's/,/, /g')
+          cat > notes.md <<EOF
+          Unofficial build of [Vesktop $TAG]($upstream) (Discord with Vencord) for Intel Macs on **macOS $MACOS_MIN High Sierra and later**. On macOS 13 or newer, use the official Vesktop from [vesktop.dev](https://vesktop.dev) instead.
+
+          **Download:** \`Vesktop-Legacy-macOS.dmg\` (the same file as \`Vesktop-${RELEASE#v}-x64.dmg\`).
+
+          **Install:** drag Vesktop to Applications. The app is unsigned, so open it the first time with **right-click → Open → Open**. See the [README]($repo_url#readme) if macOS says it's damaged.
+
+          ### Build details
+
+          * Upstream: [Vesktop $TAG]($upstream) (see its changelog)
+          * Electron $ELECTRON (Chromium 116, Node 18) instead of upstream's newer Electron, which needs a newer macOS. **Electron 26 gets no security fixes any more**, so don't open links from strangers.
+          * JavaScript polyfills for newer built-ins: $polyfills
+          * Binaries: $MINOS
+          * Launch test on GitHub's macOS 15 Intel runner (fresh profile, today's Vencord, Discord's login page): $SMOKE
+          * Discord and Vencord update themselves; this app doesn't. Vesktop's settings show a notice when a newer build is on this page.
+          * Changes from upstream: [NOTES.md]($repo_url/blob/main/NOTES.md). Source: \`vesktop-${RELEASE#v}-source.tar.gz\` (GPL-3.0).
+
+          ### Native features
+
+          $(cat files/features.md)
+
+          ---
+
+          Unofficial build of the open-source Vesktop app. Not affiliated with or endorsed by Discord Inc. or the Vencord/Vesktop projects; please don't report problems with this build to them. Client mods and third-party clients are against Discord's Terms of Service.
+          EOF
+          cat notes.md
+
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          title="Vesktop $VERSION for macOS $MACOS_MIN+ (unofficial build, Electron 26)"
+          gh release create "$RELEASE" files/out/* -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$title" --notes-file notes.md --latest
+          echo "Published [$RELEASE]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pin UPSTREAM to the published tag
+        run: |
+          set -euo pipefail
+          if [[ "$(tr -d '[:space:]' < UPSTREAM)" == "$TAG" ]]; then exit 0; fi
+          # Only move forward: a hand-built older tag doesn't change the pin.
+          newest=$(printf '%s\n%s\n' "$(tr -d '[:space:]' < UPSTREAM)" "$TAG" | sort -V | tail -1)
+          [[ "$newest" == "$TAG" ]] || exit 0
+          echo "$TAG" > UPSTREAM
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add UPSTREAM
+          git commit -m "Pin Vesktop $TAG (published $RELEASE)"
+          # Pushes with GITHUB_TOKEN don't start workflows, so this doesn't rebuild.
+          git push origin HEAD:main
+
+  # A scheduled build that fails (usually a new Vesktop release that a patch
+  # no longer fits) opens an issue, once per Vesktop tag.
+  report-failure:
+    name: Open an issue
+    needs: [resolve, build, publish]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - run: |
+          set -euo pipefail
+          title="Build failed for Vesktop ${TAG:-(unknown tag)}"
+          if gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json title --jq '.[].title' | grep -qxF "$title"; then
+            echo "An issue is already open."; exit 0
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure") | "* \(.name): \([.steps[] | select(.conclusion == "failure") | .name] | join(", "))"')
+          gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$(printf 'The daily build of Vesktop %s failed: %s\n\nFailed steps:\n%s\n\nIf a patch no longer fits, fix it in `scripts/patch-vesktop.sh` and add a line to NOTES.md; the push rebuilds.\n' "$TAG" "$run_url" "$failed")"
+
+  # GitHub turns off scheduled workflows in public repos after 60 days without
+  # repository activity. A commit every 30 quiet days keeps the schedules on.
+  keepalive:
+    name: Keep the schedule enabled
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct)
+          if (( $(date +%s) - last > 30 * 86400 )); then
+            date -u +%Y-%m-%dT%H:%M:%SZ > last-checked.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add last-checked.txt
+            git commit -m "Record the daily build check (keeps the schedule enabled)"
+            git push
+          else
+            echo "Last commit is recent; nothing to do."
+          fi

@@ -1,0 +1,86 @@
+name: Health check
+
+# Discord's web app and Vencord change every week without a new build here.
+# This downloads the latest published DMG and runs the same launch test as
+# the build, with a fresh profile, so it gets today's Vencord and today's
+# discord.com. A failure here emails the repo owner (GitHub notifies on
+# failed runs); the logged errors say what to add to scripts/polyfills.ts.
+
+on:
+  schedule:
+    - cron: "23 10 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Latest release still works
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+
+      - name: Download and install the latest release
+        run: |
+          set -euo pipefail
+          tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          echo "Testing $tag" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p Vesktop-Legacy-macOS.dmg -D "$RUNNER_TEMP"
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$RUNNER_TEMP/Vesktop-Legacy-macOS.dmg" >/dev/null
+          ditto "$mnt/Vesktop.app" "$RUNNER_TEMP/Vesktop.app"
+          hdiutil detach "$mnt" >/dev/null
+
+      - name: Smoke test (today's Vencord and discord.com)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          rc=0
+          node scripts/smoke-test.mjs "$RUNNER_TEMP/Vesktop.app" "$RUNNER_TEMP/smoke" 45 || rc=$?
+          cat "$RUNNER_TEMP/smoke/report.md" >> "$GITHUB_STEP_SUMMARY"
+          pkill -f 'Vesktop.app' || true
+          exit $rc
+
+      - name: Upload screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: health-smoke-test
+          path: ${{ runner.temp }}/smoke
+          if-no-files-found: ignore
+
+  requirements:
+    name: Discord's browser requirement
+    runs-on: ubuntu-latest
+    steps:
+      # Discord's help center often refuses scripted requests (Cloudflare),
+      # so "couldn't check" is only a warning. The smoke test above is the
+      # real check; this only gives a clearer reason when it fails.
+      - run: |
+          set -uo pipefail
+          url="https://support.discord.com/api/v2/help_center/en-us/articles/213491697.json"
+          if ! body=$(curl -fsSL --max-time 30 -A "Mozilla/5.0" "$url"); then
+            echo "::warning::Couldn't fetch Discord's system requirements ($url); check by hand: https://support.discord.com/hc/en-us/articles/213491697"
+            echo "Discord's requirements page: couldn't fetch (blocked?), not checked." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          text=$(jq -r .article.body <<<"$body" | sed 's/<[^>]*>/ /g')
+          min=$(grep -oiE 'chrome[^0-9]{0,20}[0-9]{2,3}' <<<"$text" | grep -oE '[0-9]{2,3}$' | sort -n | head -1)
+          echo "Discord's Chrome minimum: ${min:-not found}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -z "$min" ]]; then
+            echo "::warning::Couldn't find a Chrome version on Discord's requirements page"
+          elif (( min > 116 )); then
+            echo "::error::Discord now asks for Chrome $min; this app is Chrome 116 (the newest Electron that runs on macOS 10.13)"
+            exit 1
+          fi
+
+  # GitHub turns off scheduled workflows in public repos after 60 days without
+  # repository activity; build.yml's daily keepalive covers this one too.
