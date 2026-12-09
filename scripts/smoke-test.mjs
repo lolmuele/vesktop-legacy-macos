@@ -52,31 +52,50 @@ const warnings = [];
 const consoleLines = [];
 const exceptions = [];
 
+// Every wait has a limit, and a watchdog writes the report even if
+// something hangs (e.g. a DevTools call on a hidden window).
+const TOTAL_LIMIT_MS = (WATCH_SECONDS + 330) * 1000;
+const t0 = Date.now();
+const log = (...a) => console.error(`[smoke ${((Date.now() - t0) / 1000).toFixed(0)}s]`, ...a);
+
 // --- launch -----------------------------------------------------------------
+log("launching", exe);
 const child = spawn(exe, [`--remote-debugging-port=${PORT}`], {
   stdio: ["ignore", "pipe", "pipe"],
   env: { ...process.env, VENCORD_USER_DATA_DIR: dataDir },
 });
 let exited = null;
-child.on("exit", (code, signal) => (exited = { code, signal }));
+child.on("exit", (code, signal) => {
+  exited = { code, signal };
+  log("app exited", JSON.stringify(exited));
+});
 const stdout = [];
 child.stdout.on("data", (d) => stdout.push(d));
 child.stderr.on("data", (d) => stdout.push(d));
+
+let lastTargets = [];
+async function listTargets() {
+  const res = await fetch(`http://127.0.0.1:${PORT}/json/list`, { signal: AbortSignal.timeout(5000) });
+  return (lastTargets = await res.json());
+}
 
 async function findDiscordPage() {
   for (let i = 0; i < 120; i++) {
     if (exited) return null;
     try {
-      const targets = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
-      const page = targets.find((t) => t.type === "page" && /^https:\/\/(\w+\.)?discord\.com\//.test(t.url));
+      const page = (await listTargets()).find((t) => t.type === "page" && /^https:\/\/(\w+\.)?discord\.com\//.test(t.url));
       if (page) return page;
     } catch {
       // not up yet
     }
+    if (i % 15 === 0) log("waiting for Discord's page; targets:", lastTargets.map((t) => `${t.type} ${t.url}`).join(" | ") || "none");
     await sleep(1000);
   }
   return null;
 }
+
+const withTimeout = (promise, ms, what) =>
+  Promise.race([promise, sleep(ms).then(() => Promise.reject(new Error(`${what}: no answer in ${ms / 1000}s`)))]);
 
 function cdp(wsUrl) {
   const ws = new WebSocket(wsUrl);
@@ -93,18 +112,26 @@ function cdp(wsUrl) {
       listeners.forEach((fn) => fn(msg));
     }
   });
-  const ready = new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve);
-    ws.addEventListener("error", reject);
-  });
+  const ready = withTimeout(
+    new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve);
+      ws.addEventListener("error", reject);
+    }),
+    10_000,
+    "DevTools connection"
+  );
   return {
     ready,
-    send: (method, params = {}) =>
-      new Promise((resolve, reject) => {
-        const msgId = ++id;
-        pending.set(msgId, { resolve, reject });
-        ws.send(JSON.stringify({ id: msgId, method, params }));
-      }),
+    send: (method, params = {}, ms = 15_000) =>
+      withTimeout(
+        new Promise((resolve, reject) => {
+          const msgId = ++id;
+          pending.set(msgId, { resolve, reject });
+          ws.send(JSON.stringify({ id: msgId, method, params }));
+        }),
+        ms,
+        method
+      ),
     on: (fn) => listeners.push(fn),
     close: () => ws.close(),
   };
@@ -141,56 +168,87 @@ const PROBE = `(() => {
 
 let screenshotOk = false;
 let probe = null;
-try {
+
+async function run() {
   const page = await findDiscordPage();
   if (!page) {
-    failures.push(exited ? `Vesktop exited before Discord loaded (${JSON.stringify(exited)})` : "Discord's page never opened");
-  } else {
-    const client = cdp(page.webSocketDebuggerUrl);
-    await client.ready;
-    client.on(({ method, params }) => {
-      if (method === "Runtime.exceptionThrown") {
-        const d = params.exceptionDetails;
-        const text = `${d.exception?.description || d.text} (${d.url || d.scriptId || "?"}:${d.lineNumber})`;
-        consoleLines.push(`[exception] ${text}`);
-        exceptions.push(text);
-      } else if (method === "Runtime.consoleAPICalled") {
-        const text = params.args.map(describeArg).join(" ");
-        consoleLines.push(`[${params.type}] ${text}`);
-        if (params.type === "error" && OLD_ENGINE.test(text)) failures.push(`console.error: ${firstLine(text)}`);
-      } else if (method === "Log.entryAdded") {
-        const e = params.entry;
-        consoleLines.push(`[log:${e.level}] ${e.text} ${e.url || ""}`);
-        if (e.level === "error" && OLD_ENGINE.test(e.text)) failures.push(`log: ${firstLine(e.text)}`);
-      }
-    });
-    await client.send("Runtime.enable");
-    await client.send("Log.enable");
-    await client.send("Page.enable");
-    // Reload so errors thrown during startup (before we attached) are seen too.
-    // The preload runs again, so Vencord and the polyfills load again.
-    await client.send("Page.reload", { ignoreCache: true });
-
-    // Wait for the login page, then keep watching for errors.
-    const deadline = Date.now() + 90_000;
-    while (Date.now() < deadline) {
-      await sleep(2000);
-      const r = await client.send("Runtime.evaluate", { expression: PROBE, returnByValue: true }).catch(() => null);
-      probe = r?.result?.value ?? probe;
-      if (probe?.loginForm && probe?.vencord) break;
+    failures.push(
+      exited
+        ? `Vesktop exited before Discord loaded (${JSON.stringify(exited)})`
+        : `Discord's page never opened (windows: ${lastTargets.map((t) => t.url).join(", ") || "none"})`
+    );
+    return;
+  }
+  log("found", page.url);
+  const client = cdp(page.webSocketDebuggerUrl);
+  await client.ready;
+  client.on(({ method, params }) => {
+    if (method === "Runtime.exceptionThrown") {
+      const d = params.exceptionDetails;
+      const text = `${d.exception?.description || d.text} (${d.url || d.scriptId || "?"}:${d.lineNumber})`;
+      consoleLines.push(`[exception] ${text}`);
+      exceptions.push(text);
+    } else if (method === "Runtime.consoleAPICalled") {
+      const text = params.args.map(describeArg).join(" ");
+      consoleLines.push(`[${params.type}] ${text}`);
+      if (params.type === "error" && OLD_ENGINE.test(text)) failures.push(`console.error: ${firstLine(text)}`);
+    } else if (method === "Log.entryAdded") {
+      const e = params.entry;
+      consoleLines.push(`[log:${e.level}] ${e.text} ${e.url || ""}`);
+      if (e.level === "error" && OLD_ENGINE.test(e.text)) failures.push(`log: ${firstLine(e.text)}`);
     }
-    await sleep(WATCH_SECONDS * 1000);
-    const r = await client.send("Runtime.evaluate", { expression: PROBE, returnByValue: true }).catch(() => null);
-    probe = r?.result?.value ?? probe;
+  });
+  await client.send("Runtime.enable");
+  await client.send("Log.enable");
+  await client.send("Page.enable");
+  // Reload so errors thrown during startup (before we attached) are seen too.
+  // The preload runs again, so Vencord and the polyfills load again.
+  log("reloading the page");
+  await client.send("Page.reload", { ignoreCache: true }).catch((e) => warnings.push(`Reload: ${e.message}`));
 
-    const shot = await client.send("Page.captureScreenshot", { format: "png" });
+  const evaluate = async () => {
+    const r = await client.send("Runtime.evaluate", { expression: PROBE, returnByValue: true }, 10_000).catch(() => null);
+    probe = r?.result?.value ?? probe;
+  };
+
+  // Wait for the login page, then keep watching for errors.
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    await sleep(3000);
+    await evaluate();
+    if (probe?.loginForm && probe?.vencord) break;
+  }
+  log("page state:", JSON.stringify(probe));
+  log(`watching for ${WATCH_SECONDS}s`);
+  await sleep(WATCH_SECONDS * 1000);
+  await evaluate();
+
+  // Vesktop keeps its window hidden until Discord has loaded, and a hidden
+  // window never paints, so the screenshot may time out. That's not fatal.
+  try {
+    const shot = await client.send("Page.captureScreenshot", { format: "png" }, 20_000);
     fs.writeFileSync(path.join(outDir, "screenshot.png"), Buffer.from(shot.data, "base64"));
     screenshotOk = true;
-    client.close();
+  } catch (e) {
+    warnings.push(`Screenshot: ${e.message}`);
   }
-} catch (err) {
-  failures.push(`Smoke test error: ${err.stack || err}`);
+  client.close();
 }
+
+let timedOut = false;
+try {
+  await Promise.race([
+    run(),
+    sleep(TOTAL_LIMIT_MS).then(() => {
+      timedOut = true;
+      throw new Error(`gave up after ${TOTAL_LIMIT_MS / 1000}s`);
+    }),
+  ]);
+} catch (err) {
+  failures.push(`Smoke test error: ${firstLine(err.message || err)}`);
+  log(err.stack || err);
+}
+log(timedOut ? "timed out" : "done; writing the report");
 
 if (probe) {
   if (!probe.vencord) failures.push("window.Vencord is missing: Vencord didn't load");

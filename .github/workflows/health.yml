@@ -42,6 +42,7 @@ jobs:
           hdiutil detach "$mnt" >/dev/null
 
       - name: Smoke test (today's Vencord and discord.com)
+        timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |

@@ -232,10 +232,21 @@ jobs:
           echo "LSMinimumSystemVersion: $lsmin"
           [[ "$lsmin" == "$MACOSX_DEPLOYMENT_TARGET" ]] || { echo "::error::LSMinimumSystemVersion is $lsmin"; exit 1; }
 
-          [[ -f "$app/Contents/Resources/app.asar" ]] || { echo "::error::app.asar missing"; exit 1; }
-          echo "Native add-ons:"; find "$app" -name '*.node' -print
+          asar="$app/Contents/Resources/app.asar"
+          [[ -f "$asar" ]] || { echo "::error::app.asar missing"; exit 1; }
+          # Native add-ons live inside app.asar (Electron copies them out to
+          # load them), where the scan can't see them, so scan a copy too.
+          unpacked="$RUNNER_TEMP/app-asar"
+          rm -rf "$unpacked"
+          node -e 'require(process.argv[1]).extractAll(process.argv[2], process.argv[3])' \
+            "$PWD/vesktop/node_modules/@electron/asar" "$asar" "$unpacked"
+          echo "Native add-ons:"; (cd "$unpacked" && find . -name '*.node' -print)
+          if grep -q '^\* Global keybinds.*: included' "$RUNNER_TEMP/features.md"; then
+            [[ -f "$unpacked/static/dist/uiohook-napi-x64.node" ]] || { echo "::error::uiohook-napi-x64.node missing from the app"; exit 1; }
+          fi
+          if find "$unpacked" -name '*-arm64.node' | grep -q .; then echo "::error::arm64 add-ons in the app"; exit 1; fi
 
-          bash legacy/scripts/check-minos.sh "$MACOSX_DEPLOYMENT_TARGET" "$app" | tee "$RUNNER_TEMP/minos.txt"
+          bash legacy/scripts/check-minos.sh "$MACOSX_DEPLOYMENT_TARGET" "$app" "$unpacked" | tee "$RUNNER_TEMP/minos.txt"
           echo "minos=$(sed -n 's/^SUMMARY: //p' "$RUNNER_TEMP/minos.txt")" >> "$GITHUB_OUTPUT"
 
           # The DMG must open on 10.13: compressed (UDZO) with an HFS+ volume.
@@ -257,6 +268,7 @@ jobs:
 
       - name: Smoke test (launch, Vencord, Discord login page)
         id: smoke
+        timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
