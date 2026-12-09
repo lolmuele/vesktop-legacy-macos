@@ -190,14 +190,20 @@ jobs:
         working-directory: vesktop
         run: |
           set -euo pipefail
-          # @vencord/venmic (Linux screen-share audio) is an optional dependency
-          # pnpm skips on macOS, so its types are missing; stub them for tsc.
-          stub=src/legacy/venmic-typecheck-stub.d.ts
-          if [[ ! -d node_modules/@vencord/venmic ]]; then
-            echo 'declare module "@vencord/venmic";' > "$stub"
+          # @vencord/venmic (Linux screen-share audio) is an optional, Linux-only
+          # dependency that pnpm skips on macOS, so its types are missing.
+          # Unpack the package just for tsc (nothing is built), then remove it.
+          venmic=node_modules/@vencord/venmic
+          added=false
+          if [[ ! -d "$venmic" ]]; then
+            spec="@vencord/venmic@$(jq -r '.optionalDependencies["@vencord/venmic"]' package.json)"
+            tgz=$(cd "$RUNNER_TEMP" && npm pack "$spec" --silent | tail -1)
+            mkdir -p "$venmic"
+            tar -xzf "$RUNNER_TEMP/$tgz" -C "$venmic" --strip-components=1
+            added=true
           fi
           rc=0; pnpm testTypes || rc=$?
-          rm -f "$stub"
+          if [[ $added == true ]]; then rm -rf "$venmic"; fi
           exit $rc
 
       - name: Build
