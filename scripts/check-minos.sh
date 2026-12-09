@@ -2,7 +2,7 @@
 # Check that every Mach-O file under the given paths can load on macOS MAX.
 #
 # Usage: scripts/check-minos.sh MAX PATH...
-#   e.g. scripts/check-minos.sh 10.13 Vesktop.app
+#   e.g. scripts/check-minos.sh 10.13 vesktop.app
 #
 # For each Mach-O file (executables, dylibs, .node addons, frameworks) it reads
 # LC_BUILD_VERSION -> minos, or LC_VERSION_MIN_MACOSX -> version, with

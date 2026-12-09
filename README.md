@@ -16,7 +16,7 @@ that still runs on macOS 10.13.
    Terminal:
 
    ```bash
-   xattr -dr com.apple.quarantine "/Applications/Vesktop.app"
+   xattr -dr com.apple.quarantine "/Applications/vesktop.app"
    ```
 
 3. Log in with your Discord email and password, or scan the QR code with the

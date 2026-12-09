@@ -3,7 +3,7 @@
 // Vencord and open Discord's login page, and check that it all works.
 // Never logs in: no Discord account or token is used.
 //
-// Usage: node scripts/smoke-test.mjs Vesktop.app OUT_DIR [SECONDS]
+// Usage: node scripts/smoke-test.mjs vesktop.app OUT_DIR [SECONDS]
 //
 // Needs Node 22+ (global fetch and WebSocket). Talks to the page over the
 // Chrome DevTools protocol directly, because Electron 26 ships Chromium 116,
@@ -16,19 +16,24 @@
 // Exits 1 if the app dies, Discord or Vencord doesn't load, the polyfills are
 // missing, Discord says the browser is unsupported, or a script fails in a way
 // that points at the old engine (a missing function, a syntax error, ...).
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const [appPath, outDir, secondsArg] = process.argv.slice(2);
 if (!appPath || !outDir) {
-  console.error("usage: smoke-test.mjs Vesktop.app OUT_DIR [SECONDS]");
+  console.error("usage: smoke-test.mjs vesktop.app OUT_DIR [SECONDS]");
   process.exit(2);
 }
 const WATCH_SECONDS = Number(secondsArg || 30);
 const PORT = 9222;
-const exe = path.join(appPath, "Contents", "MacOS", "Vesktop");
+const exeName = spawnSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleExecutable", path.join(appPath, "Contents", "Info.plist")], { encoding: "utf8" }).stdout.trim();
+if (!exeName) {
+  console.error(`Can't read CFBundleExecutable from ${appPath}`);
+  process.exit(1);
+}
+const exe = path.join(appPath, "Contents", "MacOS", exeName);
 fs.mkdirSync(outDir, { recursive: true });
 
 // A fresh profile, as on first install, so Vesktop downloads today's Vencord.

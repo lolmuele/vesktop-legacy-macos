@@ -36,7 +36,9 @@ jobs:
           gh release download "$tag" -R "$GITHUB_REPOSITORY" -p Vesktop-Legacy-macOS.dmg -D "$RUNNER_TEMP"
           mnt=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$RUNNER_TEMP/Vesktop-Legacy-macOS.dmg" >/dev/null
-          ditto "$mnt/Vesktop.app" "$RUNNER_TEMP/Vesktop.app"
+          app=$(find "$mnt" -maxdepth 1 -iname 'vesktop.app' | head -1)
+          [[ -n "$app" ]] || { echo "::error::No vesktop.app in the DMG"; ls "$mnt"; exit 1; }
+          ditto "$app" "$RUNNER_TEMP/Vesktop.app"
           hdiutil detach "$mnt" >/dev/null
 
       - name: Smoke test (today's Vencord and discord.com)
@@ -46,7 +48,7 @@ jobs:
           rc=0
           node scripts/smoke-test.mjs "$RUNNER_TEMP/Vesktop.app" "$RUNNER_TEMP/smoke" 45 || rc=$?
           cat "$RUNNER_TEMP/smoke/report.md" >> "$GITHUB_STEP_SUMMARY"
-          pkill -f 'Vesktop.app' || true
+          pkill -if 'vesktop.app' || true
           exit $rc
 
       - name: Upload screenshot and logs

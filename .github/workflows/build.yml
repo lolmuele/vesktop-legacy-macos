@@ -218,8 +218,9 @@ jobs:
         id: verify
         run: |
           set -euo pipefail
-          app=$(find vesktop/dist -maxdepth 2 -name 'Vesktop.app' -type d | head -1)
-          [[ -n "$app" ]] || { echo "::error::No Vesktop.app in vesktop/dist"; exit 1; }
+          # Upstream's executableName makes it vesktop.app (lowercase).
+          app=$(find vesktop/dist -maxdepth 2 -iname 'vesktop.app' -type d | head -1)
+          [[ -n "$app" ]] || { echo "::error::No vesktop.app in vesktop/dist"; exit 1; }
           echo "APP=$PWD/$app" >> "$GITHUB_ENV"
           plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1"; }
 
@@ -263,7 +264,7 @@ jobs:
           node legacy/scripts/smoke-test.mjs "$APP" "$RUNNER_TEMP/smoke" 30 || rc=$?
           cat "$RUNNER_TEMP/smoke/report.md" >> "$GITHUB_STEP_SUMMARY"
           echo "result=$([[ $rc -eq 0 ]] && echo passed || echo failed)" >> "$GITHUB_OUTPUT"
-          pkill -f 'Vesktop.app' || true
+          pkill -if 'vesktop.app' || true
           exit $rc
 
       - name: Upload smoke-test screenshot and logs
