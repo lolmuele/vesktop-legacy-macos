@@ -158,6 +158,9 @@ echo "==> polyfills"
 mkdir -p src/legacy
 cp "$HERE/polyfills.ts" src/legacy/polyfills.ts
 cp "$HERE/polyfills-webauthn.ts" src/legacy/polyfills-webauthn.ts
+cp "$FILES/macosGuards.ts" src/legacy/macosGuards.ts
+# Each import goes on top, so the polyfills (added last) still run first.
+prepend_import src/main/index.ts 'import "../legacy/macosGuards"; // vesktop-legacy-macos'
 prepend_import src/main/index.ts 'import "../legacy/polyfills"; // vesktop-legacy-macos'
 prepend_import src/main/keybinds/hookProcess.ts 'import "../../legacy/polyfills"; // vesktop-legacy-macos'
 prepend_import src/preload/index.ts 'import "../legacy/polyfills"; // vesktop-legacy-macos'

@@ -27,6 +27,7 @@ updated, exactly like upstream.
 | 3 | new `src/legacy/polyfills.ts` (`core-js/es` plus `URL.canParse` / `URL.parse`, from `scripts/polyfills.ts`), imported first in `src/main/index.ts`, `src/main/keybinds/hookProcess.ts`, `src/preload/index.ts`; also bundled alone to `dist/js/polyfills.js` | adds built-ins Chromium 116 / Node 18 lack (`Object.groupBy`, `Promise.withResolvers`, `Set` methods, iterator helpers, `Promise.try`, `RegExp.escape`, `Array.fromAsync`, ...) and `URL.canParse` / `URL.parse` (see below). core-js only fills what's missing. Vencord is built with `target: esnext` and its main and preload code run in Vesktop's main process and preload, so those get the polyfills too. |
 | 3a | new `src/legacy/polyfills-webauthn.ts` (from `scripts/polyfills-webauthn.ts`), imported by the polyfills | adds `PublicKeyCredential.parseRequestOptionsFromJSON` / `parseCreationOptionsFromJSON` (WebAuthn L3, Chrome 129): decode the base64url fields (challenge, user id, credential ids, prf / largeBlob inputs) to ArrayBuffers | Discord's passkey / security-key sign-in calls them; on macOS its login page does so right away and threw `... is not a function`. Everything else that code uses exists in Chromium 116. |
 | 3b | `src/preload/index.ts`, `src/main/ipc.ts`, `src/shared/IpcEvents.ts` | the preload asks main for `polyfills.js` (new IPC `VCD_LEGACY_GET_POLYFILLS`) and runs it in the page in the same script as Vencord's renderer code, just before it, wrapped in a function | Vencord's renderer runs in the page's own JavaScript world, not the preload's. Without this, e.g. Vencord's `vcNarrator` settings crash on `Object.groupBy`. The function keeps the bundle's `"use strict"` from applying to Vencord. |
+| 3c | new `src/legacy/macosGuards.ts` (from `scripts/files/macosGuards.ts`), imported in `src/main/index.ts` | on macOS older than 10.14, `systemPreferences.getAccentColor()` returns `""` | the native call aborts the app there (see below) |
 | 4 | `package.json` → `build.electronFuses` | delete `grantFileProtocolExtraPrivileges` | that fuse was added in Electron 29 |
 | 5 | `package.json` → `build.mac`, `build.dmg` | targets DMG + zip, **x64 only**; `minimumSystemVersion: 10.13`; `identity: null`, `hardenedRuntime: false`, `notarize: false`; no `requirements` (Vencord's own certificate); no `CFBundleIconName`; DMG `UDZO` on **HFS+** | every 10.13 Mac is Intel; honest minimum version; no Apple Developer certificate; 10.13 can't open APFS DMGs |
 | 5b | `scripts/build/afterPack.mjs` | don't copy `build/Assets.car` | it's the macOS 26 icon catalog; `build/icon.icns` is used instead |
@@ -51,6 +52,22 @@ Vesktop's main, preload and shared code found no other web API newer than
 Node 18.16. The smoke test now checks `URL.canParse` in the page, and when a
 page stops responding it says so (and tries to pause it to show where it's
 stuck) instead of hanging.
+
+### `getAccentColor()` crashed the app on 10.13
+
+v1.7.2-legacy.1 closed right after opening on a real 10.13.6 Mac (`SIGTRAP`
+in `CrBrowserMain`). With Electron's published symbols for 26.6.10, the crash
+report reads: `ipcRenderer.invoke` → `SystemPreferences::GetAccentColor()` →
+`skia::NSSystemColorToSkColor()`. macOS has accent colors since 10.14; on
+10.13 Electron 26 leaves the color nil, and that function aborts on nil.
+Vencord's main code calls it on every start for the `--os-accent-color` CSS
+variable. CI can't catch this kind of crash: its macOS is newer, so the call
+works there, and the `minos` scan only checks that binaries load.
+
+To read such a report: the function names macOS prints for Electron are wrong
+(the binary is stripped). Subtract the framework's load address (under "Binary
+Images") from each frame's address and look the result up in
+`electron-v<version>-darwin-x64-symbols.zip` from Electron's release.
 
 The patch script is idempotent and every edit fails loudly if upstream
 changed the text it edits.
