@@ -244,14 +244,14 @@ jobs:
           if grep -q '^\* Global keybinds.*: included' "$RUNNER_TEMP/features.md"; then
             [[ -f "$unpacked/static/dist/uiohook-napi-x64.node" ]] || { echo "::error::uiohook-napi-x64.node missing from the app"; exit 1; }
           fi
-          if find "$unpacked" -name '*-arm64.node' | grep -q .; then echo "::error::arm64 add-ons in the app"; exit 1; fi
+          if [[ -n "$(find "$unpacked" -name '*-arm64.node')" ]]; then echo "::error::arm64 add-ons in the app"; exit 1; fi
 
           bash legacy/scripts/check-minos.sh "$MACOSX_DEPLOYMENT_TARGET" "$app" "$unpacked" | tee "$RUNNER_TEMP/minos.txt"
           echo "minos=$(sed -n 's/^SUMMARY: //p' "$RUNNER_TEMP/minos.txt")" >> "$GITHUB_OUTPUT"
 
           # The DMG must open on 10.13: compressed (UDZO) with an HFS+ volume.
           dmg=$(ls vesktop/dist/*.dmg)
-          hdiutil imageinfo "$dmg" | grep -q '^Format: UDZO' || { echo "::error::DMG isn't UDZO"; hdiutil imageinfo "$dmg" | head -20; exit 1; }
+          hdiutil imageinfo "$dmg" | grep '^Format: UDZO' >/dev/null || { echo "::error::DMG isn't UDZO"; hdiutil imageinfo "$dmg" | head -20; exit 1; }
           mnt=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
           fs=$(diskutil info "$mnt" | sed -n 's/^ *File System Personality: *//p')
@@ -371,13 +371,22 @@ jobs:
         run: |
           set -euo pipefail
           title="Vesktop $VERSION for macOS $MACOS_MIN+ (unofficial build, Electron 26)"
+          # The README's download link and the app's update notice follow "Latest",
+          # so a hand-built older tag must not take it.
+          current=$(gh release list -R "$GITHUB_REPOSITORY" --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          newest=$(printf '%s\n%s\n' "$current" "$RELEASE" | sort -V | tail -1)
+          latest=$([[ "$newest" == "$RELEASE" ]] && echo true || echo false)
           gh release create "$RELEASE" files/out/* -R "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$title" --notes-file notes.md --latest
+            --target "$GITHUB_SHA" --title "$title" --notes-file notes.md --latest="$latest"
           echo "Published [$RELEASE]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Pin UPSTREAM to the published tag
         run: |
           set -euo pipefail
+          # main may have moved during the build (a push, or the keepalive commit of
+          # this same run); from the old commit the push would be rejected.
+          git fetch --depth 1 origin main
+          git checkout -q -B main FETCH_HEAD
           if [[ "$(tr -d '[:space:]' < UPSTREAM)" == "$TAG" ]]; then exit 0; fi
           # Only move forward: a hand-built older tag doesn't change the pin.
           newest=$(printf '%s\n%s\n' "$(tr -d '[:space:]' < UPSTREAM)" "$TAG" | sort -V | tail -1)
