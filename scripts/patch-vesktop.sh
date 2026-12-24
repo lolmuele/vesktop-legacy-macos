@@ -190,6 +190,12 @@ echo "==> Electron 26 / Node 18 fixes"
 replace src/main/cli.ts 'import { parseArgs, ParseArgsOptionDescriptor } from "util";' 'import { parseArgs, ParseArgsConfig } from "util";
 // vesktop-legacy-macos: Node 18 types have no ParseArgsOptionDescriptor
 type ParseArgsOptionDescriptor = NonNullable<ParseArgsConfig["options"]>[string];'
+# Electron 26 has this type only inline, without a name (Vesktop uses it since v1.7.3).
+if grep -q WindowOpenHandlerResponse src/main/utils/makeLinksOpenExternally.ts; then
+  replace src/main/utils/makeLinksOpenExternally.ts 'import { BrowserWindow, shell, WindowOpenHandlerResponse } from "electron";' 'import { BrowserWindow, shell, WebContents } from "electron";
+// vesktop-legacy-macos: Electron 26 types have no WindowOpenHandlerResponse
+type WindowOpenHandlerResponse = ReturnType<Parameters<WebContents["setWindowOpenHandler"]>[0]>;'
+fi
 # Electron's ClipboardItem is newer than 26; write the same HTML + PNG the old way.
 replace src/main/ipc.ts 'import { app, BrowserWindow, clipboard, ClipboardItem, dialog, IpcMainInvokeEvent, session, shell } from "electron";' 'import { app, BrowserWindow, clipboard, dialog, IpcMainInvokeEvent, nativeImage, session, shell } from "electron";'
 replace src/main/ipc.ts '    clipboard.write([

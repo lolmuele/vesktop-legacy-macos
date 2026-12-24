@@ -35,6 +35,7 @@ updated, exactly like upstream.
 | 6 | `package.json` → `build.appId`, `build.publish` | `io.github.lolmuele.vesktop-legacy-macos`; publish metadata → this repo | unofficial build, never confused with official update metadata. `productName` stays `Vesktop` so settings live in the usual folder. |
 | 7 | `src/main/main.ts` + new `src/main/legacyUpdater.ts`, `src/main/legacyRelease.ts` | `./updater` → `./legacyUpdater` | the official updater would install builds that need a newer macOS. The replacement compares this build's tag (written by the patch script) with this repo's latest release; when newer, Vesktop's settings show its "outdated" card, and its button opens this repo's Releases page. Nothing is downloaded or installed. Vencord still updates itself. |
 | 8 | `src/main/cli.ts` | `ParseArgsOptionDescriptor` → a local alias of the same type | Node 18's types don't export that name; `util.parseArgs` itself is in Node 18 |
+| 8a | `src/main/utils/makeLinksOpenExternally.ts` (Vesktop v1.7.3+) | `WindowOpenHandlerResponse` → a local alias of the same type | type-only: Electron 26 has that type only inline in `setWindowOpenHandler`, without a name |
 | 9 | `src/main/ipc.ts` | "copy image": `clipboard.write([new ClipboardItem(...)])` → `clipboard.write({ html, image: nativeImage.createFromBuffer(...) })` | Electron's `ClipboardItem` is newer than 26; same HTML + PNG on the clipboard |
 | 10 | `src/main/screenShare.ts` | cast the display-media `callback` to accept `null` | type-only: Electron 26 denies the share when given `null` (`CAPTURE_FAILURE`, checked in its `electron_browser_context.cc`), its `.d.ts` just doesn't say so |
 | 11 | `pnpm-workspace.yaml` | `allowBuilds: core-js: false` | pnpm refuses unapproved install scripts; core-js's only prints an ad |
@@ -68,6 +69,14 @@ To read such a report: the function names macOS prints for Electron are wrong
 (the binary is stripped). Subtract the framework's load address (under "Binary
 Images") from each frame's address and look the result up in
 `electron-v<version>-darwin-x64-symbols.zip` from Electron's release.
+
+### Vesktop v1.7.3's permission list
+
+Since v1.7.3 Vesktop only grants Discord a fixed list of permission names.
+Checked against Electron 26.6.10: it uses the same names, except
+`speaker-selection`, which Chromium 116 doesn't have (choosing a speaker goes
+through `media` there). If a later version changes the list, compare it with
+`content_converter.cc` in Electron 26: a name it doesn't know fails silently.
 
 The patch script is idempotent and every edit fails loudly if upstream
 changed the text it edits.
