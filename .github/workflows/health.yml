@@ -68,7 +68,7 @@ jobs:
       # so "couldn't check" is only a warning. The smoke test above is the
       # real check; this only gives a clearer reason when it fails.
       - run: |
-          set -uo pipefail
+          set +e -uo pipefail   # Actions runs bash -e; nothing found is only a warning here
           url="https://support.discord.com/api/v2/help_center/en-us/articles/213491697.json"
           if ! body=$(curl -fsSL --max-time 30 -A "Mozilla/5.0" "$url"); then
             echo "::warning::Couldn't fetch Discord's system requirements ($url); check by hand: https://support.discord.com/hc/en-us/articles/213491697"
